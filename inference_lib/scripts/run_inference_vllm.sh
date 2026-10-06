@@ -1,19 +1,13 @@
 #!/bin/bash
+# Interactive chat with a MatGPTQ model through vLLM (/reset clears the history, /exit quits).
+# SLICE picks the served bitwidth: 2, 3, 4, 6 or 8.
 
 MODEL_ID="ISTA-DASLab/Llama-3.1-8B-Instruct-MatGPTQ"
-TOKENIZER="ISTA-DASLab/Llama-3.1-8B-Instruct-MatGPTQ"
-DTYPE="float16"
-GPU_MEMORY_UTIL=0.9
-TEMPERATURE=0.7
-TOP_P=0.95
-MAX_TOKENS=512
+SLICE=4
 
 python inference_demo_vllm.py \
     --model $MODEL_ID \
-    --tokenizer $TOKENIZER \
-    --dtype $DTYPE \
-    --gpu-memory-util $GPU_MEMORY_UTIL \
-    --temperature $TEMPERATURE \
-    --top-p $TOP_P \
-    --max-tokens $MAX_TOKENS \
-    --prompts "Star Wars is a Franchise "
+    --slice $SLICE \
+    --temperature 0.7 \
+    --top-p 0.95 \
+    --max-tokens 512

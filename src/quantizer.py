@@ -47,19 +47,16 @@ class Quantizer:
     @torch.no_grad()
     def quantize(self):
         device = self.device or next(self.model.parameters()).device
-        # prepare pre blocks modules
         blocks = self._get_submodule(self.block_modules)
         pre_blocks = [self._get_submodule(module_name) for module_name in self.pre_block_modules]
         blocks[0] = blocks[0].to(device)
         for module in pre_blocks:
             module.to(device)
-        # Cache
         if hasattr(self.model.config, "use_cache"):
             use_cache = self.model.config.use_cache
             self.model.config.use_cache = False
-        # Input preparation #
         blocks[0] = InputCollector(blocks[0], cpu_offload=self.cpu_offload_activations)
-        # TODO make namedtuple
+        # TODO: Use a namedtuple.
         for inp_args, inp_kwargs in self.data_loader:
             try:
                 self.model(*to(inp_args, device=device), **to(inp_kwargs, device=device))
@@ -72,18 +69,15 @@ class Quantizer:
         if dist_utils.is_dist_available_and_initialized():
             dist.barrier()
 
-        # offload pre_blocks
         if self.cpu_offload_modules:
             for module in pre_blocks:
                 module.cpu()
 
-        # Block pruning #
         for block_id, block in enumerate(blocks):
-            # TODO change to logging
+            # TODO: Use logging.
             if self.verbose:
                 dist_utils.print_on_main(f"Processing {self.block_modules} {block_id}/{len(blocks)}.")
             block = block.to(device)
-            # get layer prefix to select layers only within the block
             layer_prefix = f"{self.block_modules}.{block_id}."
             layers = select_layers(self.model, layer_prefix, self.quantizable_modules, LINEAR_LAYERS)
             handles, hooks = self._prepare_hooks_and_handles(layers)
@@ -100,11 +94,11 @@ class Quantizer:
             self._quant_group(handles)
 
             for inp_args, inp_kwargs in zip(input_args, input_kwargs):
-                out = block(*to(inp_args, device=device), **to(inp_kwargs, device=device))  # me
+                out = block(*to(inp_args, device=device), **to(inp_kwargs, device=device))
                 out = maybe_first_element(out)
                 if self.cpu_offload_activations:
                     out = out.cpu()
-                # change only first input argument
+                # Replace hidden states, preserving other inputs.
                 if len(inp_args) > 0:
                     inp_args[0].data = out
                 elif "hidden_states" in inp_kwargs:
@@ -158,7 +152,6 @@ class Quantizer:
         dequantized_weight = qlayer.get_weight()
         os.makedirs(os.path.join(self.save_dir, handle_name), exist_ok=True)
 
-        # Map tensor to CPU before save
         if perm is not None:
             invperm = torch.argsort(perm)
             torch.save(dequantized_weight[:, invperm].cpu(), os.path.join(self.save_dir, handle_name, f"{int(handle.bitwidth)}.pt"))
@@ -178,10 +171,9 @@ class Quantizer:
             master_bitwidth=handle.master_bitwidth,
             slice_bitwidth=handle.master_bitwidth,
         )
-            
+
         os.makedirs(os.path.join(self.save_dir, handle_name), exist_ok=True)
-            
-        # Map tensor to CPU before save
+
         torch.save(
             {
                 "qweight": qweight.cpu(),
@@ -191,19 +183,34 @@ class Quantizer:
             },
             os.path.join(self.save_dir, handle_name, "data.pt"),
         )
+
+        # Match weights to the code and Hessian permutation.
+        weight = handle.layer.weight if perm is None else handle.layer.weight[:, perm]
+        print(get_relative_mse_error(qlayer.get_weight(), weight, handle.H))
+
         return qlayer
 
     def _quant_group(self, handles: Dict[str, Union[MatGPTQ, GPTQ]]):
         for handle_name, handle in handles.items():
             if self.verbose:
                 dist_utils.print_on_main(f"Quantizing {handle_name}")
-                if isinstance(handle, GPTQ):
-                    qlayer = self._quant_group_gptq(handle_name, handle)
-                elif isinstance(handle, MatGPTQ):
-                    qlayer = self._quant_group_mat_gptq(handle_name, handle)
-            
-            # Replace original layer by quantized layer with given bitwidth
+            if isinstance(handle, GPTQ):
+                qlayer = self._quant_group_gptq(handle_name, handle)
+            elif isinstance(handle, MatGPTQ):
+                qlayer = self._quant_group_mat_gptq(handle_name, handle)
+            else:
+                raise TypeError(f"Unsupported quantization handle {type(handle).__name__}.")
+
+
             parent_name, child_name = handle_name.rsplit(".", 1)
             parent_module = self.model.get_submodule(parent_name)
             setattr(parent_module, child_name, qlayer)
             handle.reset()
+
+
+
+def get_relative_mse_error(q: torch.Tensor, w: torch.Tensor, H: torch.Tensor):
+    q = q.float()
+    w = w.float()
+    delta = q - w
+    return (delta).mm(H).mul(delta).mean() / (w.mm(H).mul(w).mean() + 1e-6)

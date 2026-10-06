@@ -14,18 +14,17 @@
 # limitations under the License.
 #
 
-import torch.utils.cpp_extension as torch_cpp_ext
 import os
-import pathlib
-import torch
 import re
 
+import torch
+import torch.utils.cpp_extension as torch_cpp_ext
 from setuptools import setup
 from torch.utils.cpp_extension import BuildExtension, CUDAExtension
 
 setup_dir = os.path.dirname(os.path.realpath(__file__))
-HERE = pathlib.Path(__file__).absolute().parent
 torch_version = torch.__version__
+MINIMUM_CUDA_CAPABILITY = (8, 6)
 
 
 def remove_unwanted_pytorch_nvcc_flags():
@@ -42,19 +41,11 @@ def remove_unwanted_pytorch_nvcc_flags():
             pass
 
 
-def detect_cc():
-    dev = torch.cuda.current_device()
-    major, minor = torch.cuda.get_device_capability(dev)
-    return major * 10 + minor
-
-
-cc = detect_cc()
-
-
 def get_cuda_arch_flags():
+    # Do not add a -gencode flag here. CUDAExtension selects the capabilities of
+    # the visible GPUs by default and honours TORCH_CUDA_ARCH_LIST for native and
+    # cross-compiled builds.
     flags = [
-        "-gencode",
-        "arch=compute_86,code=sm_86",
         "--expt-relaxed-constexpr",
         "--use_fast_math",
         "-std=c++20",
@@ -70,30 +61,45 @@ def get_cuda_arch_flags():
     return flags
 
 
-def third_party_cmake():
-    import subprocess
-    import sys
-    import shutil
+def validate_cuda_targets():
+    arch_list = os.environ.get("TORCH_CUDA_ARCH_LIST")
+    if arch_list:
+        print(f"CUDA architecture targets: {arch_list} (TORCH_CUDA_ARCH_LIST)")
+        return
 
-    cmake = shutil.which("cmake")
-    if cmake is None:
-        raise RuntimeError("Cannot find CMake executable.")
+    if not torch.cuda.is_available():
+        raise RuntimeError(
+            "CUDA is not available. Set TORCH_CUDA_ARCH_LIST (for example, "
+            "'8.6') when cross-compiling without a visible GPU."
+        )
 
-    retcode = subprocess.call([cmake, HERE])
-    if retcode != 0:
-        sys.stderr.write("Error: CMake configuration failed.\n")
-        sys.exit(1)
+    capabilities = sorted(
+        {
+            tuple(map(int, torch.cuda.get_device_capability(device)))
+            for device in range(torch.cuda.device_count())
+        }
+    )
+    unsupported = [
+        capability
+        for capability in capabilities
+        if capability < MINIMUM_CUDA_CAPABILITY
+    ]
+    if unsupported:
+        formatted = ", ".join(f"{major}.{minor}" for major, minor in unsupported)
+        raise RuntimeError(
+            "CUDA capability must be >= "
+            f"{MINIMUM_CUDA_CAPABILITY[0]}.{MINIMUM_CUDA_CAPABILITY[1]}; "
+            f"found {formatted}"
+        )
+
+    targets = [f"{capability[0]}.{capability[1]}" for capability in capabilities]
+    formatted = ";".join(targets)
+    os.environ["TORCH_CUDA_ARCH_LIST"] = formatted
+    print(f"CUDA architecture targets: {formatted} (visible GPUs)")
 
 
 if __name__ == "__main__":
-    assert torch.cuda.is_available(), "CUDA is not available!"
-    device = torch.cuda.current_device()
-    print(f"Current device: {torch.cuda.get_device_name(device)}")
-    print(f"Current CUDA capability: {torch.cuda.get_device_capability(device)}")
-
-    major, minor = map(int, torch.cuda.get_device_capability(device))
-    assert (major > 8) or (major >= 8 and minor >= 6), f"CUDA capability must be >= 8.6, yours is {torch.cuda.get_device_capability(device)}"
-    
+    validate_cuda_targets()
     print(f"PyTorch version: {torch_version}")
     m = re.match(r"^(\d+)\.(\d+)", torch_version)
     if not m:
@@ -102,7 +108,6 @@ if __name__ == "__main__":
     if major < 2 or (major == 2 and minor < 7):
         raise RuntimeError(f"PyTorch version must be >= 2.7, but found {torch_version}")
 
-    third_party_cmake()
     remove_unwanted_pytorch_nvcc_flags()
     setup(
         name="matgptq_cuda",
@@ -123,7 +128,6 @@ if __name__ == "__main__":
                 include_dirs=[
                     os.path.join(setup_dir, "inference_lib/matgptq_cuda/csrc/include"),
                 ],
-                define_macros=[("TARGET_CUDA_ARCH", str(cc))],
                 extra_compile_args={
                     "cxx": ["-std=c++20"],
                     "nvcc": get_cuda_arch_flags(),

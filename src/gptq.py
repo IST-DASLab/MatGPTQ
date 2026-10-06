@@ -25,6 +25,10 @@ class GPTQ:
         perchannel: bool = True,
         group_size: Optional[int] = None,
         sym: bool = False,
+        mse: bool = False,
+        mse_grid: int = 100,
+        mse_maxshrink: float = 0.8,
+        mse_norm: float = 2.0,
         rel_damp: float = 1e-2,
         block_size: int = None,
         act_order: bool = False,
@@ -34,23 +38,26 @@ class GPTQ:
         self.layer = layer
         self.W = self.layer.weight
         self.d_row, self.d_col = model_utils.get_number_of_rows_and_cols(layer)
-        # Quantizer hyperparameters
         self.bitwidth = bitwidth
         self.quantizer = Quantizer()
-        self.quantizer.configure(bits=self.bitwidth, perchannel=perchannel, sym=sym)
-        # FastOBQ hyperparameters
+        self.quantizer.configure(
+            bits=self.bitwidth,
+            perchannel=perchannel,
+            sym=sym,
+            mse=mse,
+            grid=mse_grid,
+            maxshrink=mse_maxshrink,
+            norm=mse_norm,
+        )
         self.rel_damp = rel_damp
         self.block_size = block_size or self.d_col
         self.act_order = act_order
         self.group_size = group_size
-        # backup layer properties
         self.W_device = self.W.device
         self.W_dtype = self.W.dtype
         self.W_shape = self.W.shape
-        # init hessian
         self.H = None
         self.num_samples = 0
-        # misc args
         self.verbose = verbose
 
         self.times = []
@@ -59,21 +66,12 @@ class GPTQ:
     def _validate_layer(layer):
         assert isinstance(layer, (nn.Linear, _ConvNd)), "OBC supports only linear and convolutional layers."
 
-    # preparatory methods
     @torch.no_grad()
     def update(self, input: Tensor) -> None:
-        """
-        Update the estimate of Hessian matrix from a batch of data.
-
-        Args:
-            input: batch of layer inputs
-        """
-        # get batch size
+        """Update the Hessian estimate from layer inputs."""
         batch_size = input.shape[0]
-        # init hessian
         if self.H is None:
             self.H = torch.zeros((self.d_col, self.d_col), device=input.device, dtype=torch.float32)
-        # input reshaping
         if isinstance(self.layer, nn.Linear):
             input = input.reshape(-1, input.shape[-1])
         else:
@@ -83,16 +81,12 @@ class GPTQ:
                 padding=self.layer.padding,
                 stride=self.layer.stride,
             )
-            # output size (batch_size, channels * \prod kernel_size, num_patches)
             input = unfold(input)
             input = input.transpose(1, 2).flatten(0, 1)
-        # cast input to float32 before addition
         input = input.float()
-        # hessian update
         beta = self.num_samples / (self.num_samples + batch_size)
         alpha = 2.0 / (self.num_samples + batch_size)
         self.H.addmm_(input.T, input, beta=beta, alpha=alpha)
-        # update number of collected samples
         self.num_samples += batch_size
 
     def reset(self) -> None:
@@ -103,34 +97,23 @@ class GPTQ:
 
     @torch.no_grad()
     def quantization_pre_step(self) -> None:
-        """
-        Preparatory step with hessian regularization and weight reshaping.
-        """
-        # 1) Hessian preparation
+        """Regularize the Hessian and reshape weights."""
         assert self.H is not None, "One has to process at least one sample of calibration data to run pruning"
-        # synchronize Hessians
         if dist_utils.is_dist_available_and_initialized():
             dist.all_reduce(self.H, op=dist.ReduceOp.AVG)
-        # get ids of pruned channels
         pruned_ids = torch.diag(self.H) == 0
         self.H[pruned_ids, pruned_ids] = 1
-        # Hessian regularization
         damp = self.rel_damp * torch.diag(self.H).mean()
         self.H[range(self.d_col), range(self.d_col)] += damp
-        # 2) Weight preparation
-        # copy weight, flatten and convert to float
         self.W = self.W.clone().float()
         if isinstance(self.layer, _ConvNd):
             self.W = self.W.flatten(1, -1)
         self.W[:, pruned_ids] = 0
-        # flag pre step as completed
         self.pre_step_completed = True
 
     @torch.no_grad()
     def step(self) -> Tuple[dict, dict, dict, Optional[Tensor]]:
-        # 1) define constants and chunk
         d_row, d_col, block_size, device, dtype = self.d_row, self.d_col, self.block_size, self.W_device, self.W_dtype
-        # get quantization group size
         group_size = self.group_size or d_col
         num_groups = d_col // group_size
         
@@ -145,7 +128,6 @@ class GPTQ:
             self.H.data = self.H[perm, :][:, perm]
 
         if dist_utils.is_main():
-            # prepare weight and Cholesky of H^{-1}
             w_all, H_inv_cho_all = self._prepare()
 
             w = w_all.clone()
@@ -154,18 +136,17 @@ class GPTQ:
                 self.quantizer.find_params(w, weight=True)
 
             if not self.group_size:
-                self.scale = self.quantizer.scale.to(dtype)
-                self.zero = self.quantizer.zero.to(zero.dtype)
+                # Save ungrouped parameters here; the loop never refits them.
+                scale[:, 0] = self.quantizer.scale.flatten().to(dtype)
+                zero[:, 0] = self.quantizer.zero.flatten().to(zero.dtype)
 
-                # iterate over columns
             for c1 in range(0, d_col, block_size):
                     c2 = min(c1 + block_size, d_col)
-                    ncols = c2 - c1  # number of columns
-                    w_blk = w[:, c1:c2].clone()  # column-wise weight slice
+                    ncols = c2 - c1
+                    w_blk = w[:, c1:c2].clone()
                     errs = torch.zeros_like(w_blk)
                     losses_blk = torch.zeros_like(w_blk)
                     H_inv_cho_blk = H_inv_cho[c1:c2, c1:c2]
-                    # 2) iterate over block
                     for i in range(ncols):
                         w_ci = w_blk[:, i]
                         d = H_inv_cho_blk[i, i]
@@ -184,7 +165,6 @@ class GPTQ:
                         w[:, c1 + i] = w_q
                         w_blk[:, i:].addr_(err, H_inv_cho_blk[i, i:], alpha=-1)
                         errs[:, i] = err
-                    # 3) update the weights after block
                     w[:, c2:].addmm_(errs, H_inv_cho[c1:c2, c2:], alpha=-1)
         else:
             qweight = torch.empty(d_row, d_col, device=device, dtype=torch.uint8)
@@ -207,14 +187,11 @@ class GPTQ:
     @torch.no_grad()
     def _prepare(self):
         w = self.W
-        # get columns with all zeros
         zero_cols = torch.nonzero(w.eq(0).all(dim=0))
         H = self.H
-        # mask rows with zero input channels
         H[zero_cols, :] = 0
         H[:, zero_cols] = 0
         H[zero_cols, zero_cols] = 1
-        # invert
         H = linalg_utils.inv_sym(H)
         H_inv_cho = torch.linalg.cholesky(H, upper=True)
         return w, H_inv_cho

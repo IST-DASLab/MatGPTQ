@@ -29,12 +29,12 @@
 
 #include <vector>
 #include <iostream>
+#include <optional>
 #include <utility>
 
 #include "include/common.cuh"
 #include "include/gemm.h"
 #include "include/utils.h"
-#include "include/benchmark.h"
 
 namespace MATGPTQ_CUDA {
 
@@ -58,6 +58,12 @@ torch::Tensor pack_matgptq_qweights(torch::Tensor const &qweights,
     TORCH_CHECK(n_in_features % group_size == 0, "group_size must divide n_in_features. Got group_size=", group_size,", n_in_features=", n_in_features);
   }
   
+  if (bitwidth < 8) {
+    TORCH_CHECK(qweights.numel() == 0 || qweights.max().item<uint8_t>() < (1 << bitwidth),
+                "qweights must be ", bitwidth, "-bit codes (values < ", 1 << bitwidth,
+                "); to keep only the top bits of a master, shift it right first");
+  }
+
   Features features = Features{._ = static_cast<u32>(feature_flag)};
   int dev = qweights.get_device();
   auto buffer0 = torch::zeros({n_out_features * n_in_features / 32}, torch::dtype(torch::kUInt64).device(torch::kCPU));
@@ -150,14 +156,28 @@ torch::Tensor matmul_matgptq(torch::Tensor const &input,
                              int64_t n_in_features, 
                              int64_t bitwidth,
                              int64_t group_size, 
-                             int64_t feature_flag) 
+                             int64_t feature_flag,
+                             std::optional<torch::Tensor> const &matgptq_zeros)
   {
   torch::checkDeviceType("matmul_matgptq", {input, matgptq_weights, matgptq_scales}, at::DeviceType::CUDA);
+  // Per-group zero points in master codes, reordered like the scales; absent means the
+  // symmetric 128.
+  if (matgptq_zeros.has_value()) {
+    TORCH_CHECK(matgptq_zeros->device() == matgptq_scales.device(), "matgptq_zeros must be on the scales' device");
+    TORCH_CHECK(matgptq_zeros->dtype() == matgptq_scales.dtype(), "matgptq_zeros must have the scales' dtype");
+    TORCH_CHECK(matgptq_zeros->numel() == matgptq_scales.numel(), "matgptq_zeros must have one value per scale");
+    TORCH_CHECK(matgptq_zeros->is_contiguous(), "matgptq_zeros must be contiguous");
+  }
   torch::checkAllSameGPU("matmul_matgptq", {{input, "input", 0}, {matgptq_weights, "matgptq_weights", 1}, {matgptq_scales, "matgptq_scales", 2}});
   TORCH_CHECK(matgptq_weights.dtype() == torch::kUInt32, "matgptq_weights must be uint32");
   TORCH_CHECK(matgptq_weights.is_contiguous(), "matgptq_weights must be contiguous");
   TORCH_CHECK(matgptq_weights.dim() == 1, "qweights must be 1D");
-  TORCH_CHECK(matgptq_weights.size(0) == (bitwidth * n_out_features * n_in_features / 32), "matgptq_weights has the wrong size");
+  // A packing of R bit planes serves every bitwidth <= R: the planes are MSB-first, so a
+  // narrower slice reads a prefix of them.
+  const int64_t plane_words = n_out_features * n_in_features / 32;
+  TORCH_CHECK(matgptq_weights.size(0) % plane_words == 0, "matgptq_weights is not a whole number of bit planes");
+  TORCH_CHECK(matgptq_weights.size(0) / plane_words >= bitwidth, "matgptq_weights holds ",
+              matgptq_weights.size(0) / plane_words, " bit planes, too few for bitwidth ", bitwidth);
   // TORCH_CHECK(matgptq_scales.dtype() == torch::kFloat16, "matgptq_scales must be float16");
   TORCH_CHECK(bitwidth == 2 || bitwidth == 3 || bitwidth == 4 || bitwidth == 6 || bitwidth == 8, "bitwidth must be one of {2, 3, 4, 6, 8}");
   TORCH_CHECK(group_size == -1 || group_size == 32 || group_size == 128, "group_size must be one of {-1, 32, 128}");
@@ -167,6 +187,8 @@ torch::Tensor matmul_matgptq(torch::Tensor const &input,
 
   Features features = Features{._ = static_cast<u32>(feature_flag)};
   int dev = matgptq_weights.get_device();
+  // The kernels cache per-device launch configuration and query the current device.
+  const c10::cuda::CUDAGuard device_guard(dev);
 
   auto k = input.size(-2);
 
@@ -181,6 +203,7 @@ torch::Tensor matmul_matgptq(torch::Tensor const &input,
     k, 
     matgptq_weights.data_ptr(), 
     matgptq_scales.data_ptr(), 
+    matgptq_zeros.has_value() ? matgptq_zeros->data_ptr() : nullptr,
     input.data_ptr(), 
     output.data_ptr(),
     at::cuda::getCurrentCUDAStream(dev), 
@@ -197,7 +220,7 @@ TORCH_EXPOSE_DEFINITIONS
 TORCH_LIBRARY(_matgptq_cuda_C, m) {
   m.def("pack_matgptq_qweights(Tensor qweights, int n_out_features, int n_in_features, int bitwidth, int group_size, int feature_flag) -> Tensor");
   m.def("reorder_matgptq_scales(Tensor scales, int n_out_features, int n_in_features, int group_size) -> Tensor");
-  m.def("matmul_matgptq(Tensor input, Tensor matgptq_weights, Tensor matgptq_scales, int n_out_features, int n_in_features, int bitwidth, int group_size, int feature_flag) -> Tensor");
+  m.def("matmul_matgptq(Tensor input, Tensor matgptq_weights, Tensor matgptq_scales, int n_out_features, int n_in_features, int bitwidth, int group_size, int feature_flag, Tensor? matgptq_zeros=None) -> Tensor");
 }
 
 TORCH_LIBRARY_IMPL(_matgptq_cuda_C, CUDA, m) {

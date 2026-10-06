@@ -14,6 +14,17 @@ from src.model_utils import load_mat_gptq_weights
 from src.quant_utils_matgpqt import matryoshka_slice
 from matgptq_cuda.matgptq_linear import MatGPTQLinear
 
+class PermutedInput(torch.nn.Module):
+    """Applies the act_order permutation, which the kernel leaves out, to the layer input."""
+
+    def __init__(self, linear, perm):
+        super().__init__()
+        self.linear, self.perm = linear, perm
+
+    def forward(self, x):
+        return self.linear(x[..., self.perm])
+
+
 def replace_with_matgptq_linear(
     model: AutoModelForCausalLM,
     quantized_weights_path: Union[str, os.PathLike],
@@ -35,8 +46,11 @@ def replace_with_matgptq_linear(
             ).cuda(),
             layer_data["scale"].cuda(),
             bitwidth,
-            group_size
+            group_size,
+            None if layer_data.get("zero") is None else layer_data["zero"].cuda(),
         )
+        if layer_data.get("perm") is not None:
+            m_layer = PermutedInput(m_layer, layer_data["perm"].long().cuda())
         # Derive parent module and attribute name from the dotted layer path
         *parent_path, attr = layer_name.split(".")
         parent = model.get_submodule(".".join(parent_path)) if parent_path else model

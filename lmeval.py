@@ -55,6 +55,8 @@ def parse_eval_args() -> argparse.Namespace:
     parser.add_argument("--gen_kwargs", default=None, help=("String arguments for model generation on greedy_until tasks," " e.g. `temperature=0,top_k=0,top_p=0`."))
     parser.add_argument("--verbosity", "-v", type=str.upper, default="INFO", metavar="CRITICAL|ERROR|WARNING|INFO|DEBUG", help="Controls the reported logging error level. Set to DEBUG when testing + adding new task configurations for comprehensive log output.")
     parser.add_argument("--seed", type=int, default=1, help="Seed for reproduction.")
+    parser.add_argument("--apply_chat_template", action="store_true", help="Wrap prompts in the model's chat template. Required by the Llama task configs (gsm8k_llama, mmlu_llama, ifeval) on Instruct models.")
+    parser.add_argument("--fewshot_as_multiturn", action="store_true", help="Present few-shot examples as separate chat turns. Only meaningful with --apply_chat_template.")
     # Quantization params
     parser.add_argument("--method", type=str, default="matgptq", choices=["matgptq", "gptq"], help="Algorithm that was used for quantization.")
     parser.add_argument("--quant_weights_path", type=str, default=None, help="Path to quantized weights.")
@@ -148,9 +150,9 @@ def cli_evaluate(args: Union[argparse.Namespace, None] = None) -> None:
 
     if args.output_path:
         path = Path(args.output_path)
-        if path.is_file() or Path(args.output_path).joinpath(f"results_seed={args.seed}.json").is_file():
+        if path.is_file() or Path(args.output_path).joinpath(f"seed{args.seed}.json").is_file():
             eval_logger.warning(f"File already exists at {path}. Results will be overwritten.")
-            output_path_file = path.joinpath(f"results_seed={args.seed}.json")
+            output_path_file = path.joinpath(f"seed{args.seed}.json")
             assert not path.is_file(), "File already exists"
         elif path.suffix in (".json", ".jsonl"):
             output_path_file = path
@@ -158,7 +160,7 @@ def cli_evaluate(args: Union[argparse.Namespace, None] = None) -> None:
             path = path.parent
         else:
             path.mkdir(parents=True, exist_ok=True)
-            output_path_file = path.joinpath(f"results_seed={args.seed}.json")
+            output_path_file = path.joinpath(f"seed{args.seed}.json")
     elif args.log_samples and not args.output_path:
         assert args.output_path, "Specify --output_path"
 
@@ -182,7 +184,9 @@ def cli_evaluate(args: Union[argparse.Namespace, None] = None) -> None:
         random_seed=args.seed,
         numpy_random_seed=args.seed,
         torch_random_seed=args.seed,
-        fewshot_random_seed=args.seed
+        fewshot_random_seed=args.seed,
+        apply_chat_template=args.apply_chat_template,
+        fewshot_as_multiturn=args.fewshot_as_multiturn,
     )
 
     if results is not None:

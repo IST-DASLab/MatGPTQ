@@ -1,47 +1,28 @@
+"""vLLM plugin serving MatGPTQ checkpoints (pack_matgptq_for_vllm.py) through the kernel; SLICE_LEVEL picks the bitwidth."""
 import os
-import sys
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import torch
 from torch.nn.parameter import Parameter
-from vllm.model_executor.utils import set_weight_attrs
-from vllm.model_executor.parameter import ModelWeightParameter
-from vllm.model_executor.layers.quantization import register_quantization_config
-from vllm.model_executor.layers.quantization.base_config import QuantizationConfig, QuantizeMethodBase
 from vllm.model_executor.layers.linear import LinearBase, LinearMethodBase, UnquantizedLinearMethod
+from vllm.model_executor.layers.quantization import register_quantization_config
+from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
+from vllm.model_executor.parameter import ModelWeightParameter
+from vllm.model_executor.utils import set_weight_attrs
 
-from src.quant_utils_matgpqt import matryoshka_slice
+from matgptq_cuda.matgptq_linear import SERVABLE_BITWIDTHS, MatGPTQLinear
 
-import matgptq_cuda
-from matgptq_cuda.matgptq_linear import MatGTPQ_FeatureFlags
 
 @register_quantization_config("matgptq_quant")
 class MatGPTQConfig(QuantizationConfig):
-    """Custom quantization config."""
+    """An 8-bit MatGPTQ master checkpoint, sliced at load time and served by the kernel."""
 
-    def __init__(
-        self,
-        group_size: int = 128,
-        master_bitwidth: int = 8,
-        inference_bitwidth: int = 4,
-        quant_dtype: str = "float16",
-        modules_to_not_convert: list[str] | None = None,
-    ) -> None:
+    def __init__(self, bitwidth: int, group_size: int = 128, modules_to_not_convert: list[str] | None = None):
         super().__init__()
-        assert group_size in [-1, 32, 128]
-        assert quant_dtype in ["float16", "bfloat16"]
-        dtype_map = {
-            "float16": torch.float16,
-            "bfloat16": torch.bfloat16,
-        }
-
+        if bitwidth not in SERVABLE_BITWIDTHS:
+            raise ValueError(f"the kernel serves bitwidths {SERVABLE_BITWIDTHS}, not {bitwidth}")
+        self.bitwidth = bitwidth
         self.group_size = group_size
-        self.master_bitwidth = master_bitwidth
-        self.inference_bitwidth = inference_bitwidth
-        self.quant_dtype = dtype_map.get(quant_dtype, torch.float16)
-        self.modules_to_not_convert = modules_to_not_convert
-
-        self.flag = MatGTPQ_FeatureFlags.ASYNC + MatGTPQ_FeatureFlags.IS_BF16 * (self.quant_dtype == torch.bfloat16)
+        self.modules_to_not_convert = modules_to_not_convert or ["lm_head", "norm"]
 
     def get_name(self) -> str:
         return "matgptq_quant"
@@ -59,143 +40,67 @@ class MatGPTQConfig(QuantizationConfig):
 
     @classmethod
     def from_config(cls, config: dict) -> "MatGPTQConfig":
-        group_size = cls.get_from_keys(config, ["group_size"])
-        master_bitwidth = cls.get_from_keys(config, ["master_bitwidth"])
-        inference_bitwidth = cls.get_from_keys(config, ["inference_bitwidth"])
-        modules_to_not_convert = cls.get_from_keys(config, ["modules_to_not_convert"])
-        quant_dtype = cls.get_from_keys(config, ['quant_dtype'])
-        return cls(
-            group_size,
-            master_bitwidth,
-            inference_bitwidth,
-            quant_dtype,
-            modules_to_not_convert,
-        )
+        if int(config.get("master_bitwidth", 8)) != 8:
+            raise ValueError("the kernel serves 8-bit masters only")
+        if "inference_uniform_bitwidth" not in config:
+            raise ValueError("this checkpoint predates pack_matgptq_for_vllm.py (lookahead slices, .scales); "
+                             "re-quantize and pack it")
+        packed = int(config["inference_uniform_bitwidth"])
+        bitwidth = int(os.environ.get("SLICE_LEVEL", packed))
+        if bitwidth != packed:
+            # the weight sizes depend on the bitwidth, but vLLM's torch.compile cache key does
+            # not see SLICE_LEVEL: a graph cached at another bitwidth would be reused and fail
+            os.environ.setdefault("VLLM_DISABLE_COMPILE_CACHE", "1")
+        print(f"[matgptq] serving {bitwidth}-bit slices of the 8-bit master")
+        return cls(bitwidth, int(config.get("group_size", 128)), config.get("modules_to_not_convert"))
 
-    def get_quant_method(
-        self, layer: torch.nn.Module, prefix: str
-    ) -> QuantizeMethodBase | None:
-        # Dispatch based on layer type
-        if self.modules_to_not_convert is not None and any(
-            prefix.endswith(module) for module in self.modules_to_not_convert
-        ):
+    def get_quant_method(self, layer: torch.nn.Module, prefix: str) -> LinearMethodBase | None:
+        if not isinstance(layer, LinearBase):
+            return None
+        if any(prefix.endswith(m) or f".{m}." in prefix for m in self.modules_to_not_convert):
             return UnquantizedLinearMethod()
-        
-        if isinstance(layer, LinearBase):
-            return MatGPTQLinearMethod(self)
-        return None
-    
+        return MatGPTQLinearMethod(self)
+
 
 class MatGPTQLinearMethod(LinearMethodBase):
-    """Custom quantization method for linear layers."""
 
     def __init__(self, config: MatGPTQConfig):
         super().__init__()
         self.config = config
 
-    def create_weights(
-        self, 
-        layer: torch.nn.Module,
-        input_size_per_partition: int,
-        output_partition_sizes: list[int],
-        input_size: int,
-        output_size: int,
-        params_dtype: torch.dtype,
-        **extra_weight_attrs
-    ):
-        if input_size_per_partition % self.config.group_size != 0:  # noqa: E501
-            raise ValueError(
-                "The input size is not aligned with the quantized "
-                "weight shape. This can be caused by too large "
-                "tensor parallel size. Or other skill issues."
-            )
+    def create_weights(self, layer, input_size_per_partition, output_partition_sizes, input_size, output_size,
+                       params_dtype, **extra_weight_attrs):
+        rows, cols = sum(output_partition_sizes), input_size_per_partition
+        groups = 1 if self.config.group_size == -1 else cols // self.config.group_size
+        layer.register_parameter("qweight", ModelWeightParameter(
+            data=torch.empty(rows, cols, dtype=torch.uint8), input_dim=1, output_dim=0,
+            weight_loader=extra_weight_attrs.get("weight_loader")))
+        for name in ("q_coeff", "zero"):
+            p = Parameter(torch.empty(rows, groups, dtype=torch.float16), requires_grad=False)
+            set_weight_attrs(p, {"input_dim": 1, "output_dim": 0, "packed_dim": 1, "pack_factor": 1}
+                             | extra_weight_attrs)
+            layer.register_parameter(name, p)
+        perm = Parameter(torch.empty(cols, dtype=torch.int32), requires_grad=False)
+        set_weight_attrs(perm, {"input_dim": 0} | extra_weight_attrs)
+        layer.register_parameter("perm", perm)
 
-        self.n_out_features = sum(output_partition_sizes)
-        self.n_in_features = input_size_per_partition
+    def process_weights_after_loading(self, layer) -> None:
+        bits, dtype = self.config.bitwidth, layer.params_dtype
+        scale, zero, perm = layer.q_coeff.data.to(dtype), layer.zero.data, layer.perm.data.long()
+        zeros = None if bool((zero == 128).all()) else zero
+        layer.matgptq = MatGPTQLinear(layer.qweight.data >> (8 - bits), scale, bits, self.config.group_size, zeros)
+        if perm.max() >= len(perm):  # a tensor-parallel shard holds global indices no local gather can use
+            raise ValueError("the MatGPTQ kernel plugin supports tensor_parallel_size=1 only")
+        identity = torch.equal(perm, torch.arange(len(perm), device=perm.device))
+        layer.matgptq_perm = None if identity else Parameter(perm, requires_grad=False)
+        for name in ("qweight", "q_coeff", "zero", "perm"):
+            delattr(layer, name)
 
-        qweight = ModelWeightParameter(
-            data=torch.empty(
-                sum(output_partition_sizes),
-                input_size_per_partition,
-                dtype=torch.uint8,
-            ),
-            input_dim=1,
-            output_dim=0,
-            weight_loader=extra_weight_attrs.get("weight_loader"),
-        )
-
-        layer.register_parameter("qweight", qweight)
-
-        scales = Parameter(
-            torch.empty(
-                self.n_out_features,
-                input_size_per_partition // self.config.group_size,
-                dtype=self.config.quant_dtype
-            ),
-            requires_grad=False,
-        )
-        set_weight_attrs(
-            scales,
-            {
-                "input_dim": 1,
-                "output_dim": 0,
-                "packed_dim": 1,
-                "pack_factor": 1,
-            }
-            | extra_weight_attrs,
-        )
-        
-        layer.register_parameter("scales", scales)
-
-    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:        
-        with torch.no_grad():
-            layer.matgptq_weights = Parameter(
-                torch.ops.matgptq_cuda.pack_matgptq_qweights(
-                    matryoshka_slice(
-                        layer.qweight.data, 
-                        self.config.master_bitwidth, 
-                        self.config.inference_bitwidth
-                    ),
-                    self.n_out_features, 
-                    self.n_in_features, 
-                    self.config.inference_bitwidth,
-                    self.config.group_size,
-                    self.config.flag,
-                ), 
-                requires_grad=False
-            )
-            layer.matgptq_scales = Parameter(
-                torch.ops.matgptq_cuda.reorder_matgptq_scales(
-                    layer.scales, 
-                    self.n_out_features, 
-                    self.n_in_features, 
-                    self.config.group_size
-                ), 
-                requires_grad=False
-            )
-
-            del layer.qweight
-            del layer.scales
-
-    def apply(
-        self,
-        layer: torch.nn.Module,
-        x: torch.Tensor,
-        bias: torch.Tensor | None = None) -> torch.Tensor:
-        
-        y = torch.ops.matgptq_cuda.matmul_matgptq(
-            x,
-            layer.matgptq_weights,
-            layer.matgptq_scales,
-            self.n_out_features,
-            self.n_in_features,
-            self.config.inference_bitwidth,
-            self.config.group_size,
-            self.config.flag
-        )
-
-        y = y.view(*x.shape[:-1], y.shape[-1])
+    def apply(self, layer, x: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor:
+        x2 = x.reshape(-1, x.shape[-1])
+        if layer.matgptq_perm is not None:
+            x2 = x2[:, layer.matgptq_perm]
+        y = layer.matgptq(x2).view(*x.shape[:-1], -1)
         if bias is not None:
             y += bias
-
         return y

@@ -26,6 +26,7 @@ int matmul_matgptq_host(int64_t bitwidth,
                         int64_t k, // batch size
                         const void *matgptq_weights, 
                         const void *matgptq_scales, 
+                        const void *matgptq_zeros, // per-group zero points, or nullptr: symmetric
                         const void *input, 
                         void *output, 
                         cudaStream_t stream,

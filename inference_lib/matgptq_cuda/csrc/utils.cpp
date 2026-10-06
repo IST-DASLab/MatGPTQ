@@ -183,21 +183,24 @@ void split_up_n_bits(int64_t bitwidth,
       for (u64 t = 0; t < 4; t++) {
         const u8 *w = _w + t * 16 * 16;
         for (u64 j = 0; j < 8; j++) {
-          u32 val = *(w++);
-          u64 lsb = (val & 0b11ull);
-          u32 msb0 = (val & 0b100u) >> 2ull;
-          u32 msb1 = (val & 0b1000u) >> 3ull;
-          (*buffer0) |= (lsb << ((t * 8ull + j) * 2ull));
-          (*buffer1) |= (msb0 << (t * 8ull + j));
+          // Planes are MSB-first: an r-bit code is placed at the top of the master
+          // byte, so every plane holds the same master bit(s) whatever the width, and
+          // the first r planes of any packing are exactly its r-bit MSB slice. A
+          // buffer packed at R bits therefore serves every width <= R at run time.
+          const u32 q = static_cast<u32>(*(w++)) << (8 - bitwidth);
+          const u64 top = (q >> 6u) & 0b11u; // bits 7-6 -> v0
+          const u32 bit5 = (q >> 5u) & 0b1u; // bit 5    -> v1
+          const u32 bit4 = (q >> 4u) & 0b1u; // bit 4    -> v2
+          const u64 mid = (q >> 2u) & 0b11u; // bits 3-2 -> v3
+          const u64 low = q & 0b11u;         // bits 1-0 -> v4
+          (*buffer0) |= (top << ((t * 8ull + j) * 2ull));
+          (*buffer1) |= (static_cast<u32>(bit5) << (t * 8ull + j));
           if (bitwidth >= 4) {
-            (*buffer2) |= (msb1 << (t * 8ull + j));
+            (*buffer2) |= (static_cast<u32>(bit4) << (t * 8ull + j));
             if (bitwidth >= 6) {
-              val >>= 4u;
-              msb0 = val & 0b11ull;
-              (*buffer3) |= (static_cast<u64>(msb0) << (t * 8ull + j) * 2ull);
+              (*buffer3) |= (mid << ((t * 8ull + j) * 2ull));
               if (bitwidth >= 8) {
-                msb1 = (val >> 2ull) & 0b11ull;
-                (*buffer4) |= (static_cast<u64>(msb1) << ((t * 8ull + j) * 2ull));
+                (*buffer4) |= (low << ((t * 8ull + j) * 2ull));
               }
             }
           }

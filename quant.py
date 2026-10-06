@@ -29,6 +29,10 @@ def parse_args():
     # Quantization params
     parser.add_argument("--group_size", type=int, default=None, help="How many weight columns (input features) are quantized with the same statistics, default = all of them")
     parser.add_argument("--act_order", action="store_true", help="Whether to permute in activation order.")
+    parser.add_argument("--mse", action="store_true", help="GPTQ: choose each group's (scale, zero) by a per-row grid search over shrunk ranges, minimising sum |w - Q(w)|^norm, instead of the plain min/max fit.")
+    parser.add_argument("--mse_grid", type=int, default=100, help="GPTQ --mse: number of shrink steps between 1 and 0 (only those >= 1 - maxshrink are tried).")
+    parser.add_argument("--mse_maxshrink", type=float, default=0.8, help="GPTQ --mse: fraction of the grid to sweep, i.e. the smallest range multiplier tried is 1 - maxshrink.")
+    parser.add_argument("--mse_norm", type=float, default=2.0, help="GPTQ --mse: exponent of the error norm (2.0 = squared error).")
     parser.add_argument("--sym", action="store_true", help="Whether to use symmetric quantization")
     parser.add_argument("--perchannel", action="store_true", help="Fit a unique quantizer to each output dim.")
     parser.add_argument("--rel_damp", type=float, default=1e-2)
@@ -40,6 +44,11 @@ def parse_args():
     parser.add_argument("--bitwidth_options", nargs="+", type=int, help="List of bitwidths to quantize the model.")
     parser.add_argument("--bitwidth_weights", nargs="+", type=float, help="List of weights for each bitwidth.")
     parser.add_argument("--master_bitwidth", type=int, help="Quantization bitwidth loaded to produce hessian. Must be in bitwidth_options.")
+    parser.add_argument("--scale_search", action="store_true", help="Choose the per-group scale and zero by minimising the diag(H)-weighted error of every slice, instead of fitting the master grid to the weight range. Adds nothing to the checkpoint - both are already stored per group and shared by all slices - so slicing stays a plain shift.")
+    parser.add_argument("--scale_search_grid", type=int, default=None, help="Number of scale shrink factors tried by --scale_search. Defaults to 32 with --sym, 24 without.")
+    parser.add_argument("--scale_search_zero_grid", type=int, default=4, help="Number of zero offsets tried per scale by --scale_search, spread over one step of the coarsest slice. Ignored for symmetric quantization, which has no zero to spend.")
+    parser.add_argument("--scale_search_maxshrink", type=float, default=None, help="Smallest scale multiplier tried by --scale_search, i.e. how far it may trade master-range clipping for a finer sliced grid. Defaults to the measured optimum: 0.12 with --sym, 0.25 without.")
+    parser.add_argument("--scale_search_normalize", action="store_true", help="Score --scale_search candidates by each bitwidth's error relative to the default parameters instead of the raw sum. Trades the coarsest slice for the middle precisions: worth ~0.06 ppl at 4 bits and ~0.56 at 3 bits on Llama-3.1-8B.")
     # Logging params
     parser.add_argument("--log_wandb", default=False, action="store_true", help="Log to W&B")
     # Misc params
@@ -86,7 +95,7 @@ def main():
     # Load calibration data
     args.calibration_sequence_length = args.calibration_sequence_length or model.config.max_position_embeddings
     calibration_data = get_data(
-        args.calibration_data, args.calibration_tokens, args.calibration_sequence_length, tokenizer, train=True
+        args.calibration_data, args.calibration_tokens, args.calibration_sequence_length, tokenizer, train=True, seed=args.seed
     )
     # Take slice (if running on multiple workers)
     if dist_utils.is_dist_available_and_initialized():
@@ -106,23 +115,22 @@ def main():
             group_size=args.group_size,
             sym=args.sym,
             act_order=args.act_order,
-            bitwidth=args.bitwidth
+            bitwidth=args.bitwidth,
+            mse=args.mse,
+            mse_grid=args.mse_grid,
+            mse_maxshrink=args.mse_maxshrink,
+            mse_norm=args.mse_norm,
         )
     elif args.method == "matgptq":
         assert args.master_bitwidth, "Specify the master bitwidth for MatGPTQ."
         assert len(args.bitwidth_options) > 0, "Specify the bitwidth options for MatGPTQ."
-        assert len(args.bitwidth_weights) > 0, "Specify the bitwidth weights for MatGPTQ."
-        assert args.master_bitwidth in args.bitwidth_options, f"Master bitwidth {args.calibration_bitwidth} is not in bitwidth_options."
-    
-        # Move calibration_bitwidth to last position (last bitwidth is used for hessian)
-        args.bitwidth_options = [bits for bits in args.bitwidth_options if bits != args.master_bitwidth] + [args.master_bitwidth]
-        assert args.master_bitwidth == max(args.bitwidth_options), f"Master bitwidth {args.master_bitwidth} must be the maximum of bitwidth_weights {args.bitwidth_weights}."
+        assert len(args.bitwidth_weights) == len(args.bitwidth_options), "Give one bitwidth weight per bitwidth option."
+        assert len(set(args.bitwidth_options)) == len(args.bitwidth_options), "Bitwidth options must be unique."
+        assert args.master_bitwidth == max(args.bitwidth_options), f"Master bitwidth {args.master_bitwidth} must be the maximum of bitwidth_options {args.bitwidth_options}."
 
-        dist_utils.print_on_main(f"Master Bitwidth: {args.master_bitwidth}, Bitwidth options: {args.bitwidth_options}")
-
-        args.bitwidth_weights = zip(args.bitwidth_options, args.bitwidth_weights)  # zip bitwidths with weights
-        args.bitwidth_weights = {bits: weight for bits, weight in args.bitwidth_weights if bits in args.bitwidth_options}
-        dist_utils.print_on_main(f"Bitwidth weights: {args.bitwidth_weights}")
+        # in the order of --bitwidth_options; MatGPTQ weights the propagated residual and the scale search with them
+        args.bitwidth_weights = dict(zip(args.bitwidth_options, args.bitwidth_weights))
+        dist_utils.print_on_main(f"Master bitwidth: {args.master_bitwidth}, bitwidth weights: {args.bitwidth_weights}")
 
         quant_method = MatGPTQ
         quant_kwargs = dict(
@@ -134,6 +142,11 @@ def main():
             act_order=args.act_order,
             bitwidth_options=args.bitwidth_options,
             bitwidth_weights=args.bitwidth_weights,
+            scale_search=args.scale_search,
+            scale_search_grid=args.scale_search_grid,
+            scale_search_zero_grid=args.scale_search_zero_grid,
+            scale_search_maxshrink=args.scale_search_maxshrink,
+            scale_search_normalize=args.scale_search_normalize,
         )
 
     # Override save dir name

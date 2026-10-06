@@ -1,4 +1,4 @@
-from typing import Tuple
+from typing import Optional, Tuple
 import torch
 import matgptq_cuda._CUDA 
 
@@ -34,6 +34,7 @@ def matmul_matgptq(
     bitwidth: int,
     group_size: int,
     feature_flag: int,
+    matgptq_zeros: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     return matgptq_cuda._CUDA.matmul_matgptq(
         input,
@@ -44,6 +45,7 @@ def matmul_matgptq(
         bitwidth,
         group_size,
         feature_flag,
+        matgptq_zeros,
     )
 
 @matmul_matgptq.register_fake
@@ -56,6 +58,7 @@ def matmul_matgptq_fake(
     bitwidth: int,
     group_size: int,
     feature_flag: int,
+    matgptq_zeros: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     return input.new_empty(
         (input.shape[-2], n_out_features), 

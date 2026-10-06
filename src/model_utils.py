@@ -15,7 +15,6 @@ from src.common_utils import to
 from src.quant_utils_matgpqt import FakeMatryoshkaLinear, dequantize
 
 
-### Layer and activation getters
 
 
 class CatcherExit(Exception):
@@ -79,7 +78,6 @@ def get_lm_logits(hidden_states: torch.Tensor, model: nn.Module):
         raise ValueError(f"{model.config.model_type} is not supported.")
     return lm_logits
 
-### Calibration utils and modules
 
 LINEAR_LAYERS = (nn.Linear, _ConvNd)
 
@@ -97,7 +95,7 @@ class InputCollector(nn.Module):
         self.input_kwargs = []
 
     def __getattr__(self, name):
-        # avoid infinite recursion for known attrs
+        # Delegate known attributes to avoid recursion.
         if name in {"module", "cpu_offload", "input_args", "input_kwargs"}:
             return super().__getattr__(name)
         return getattr(self.module, name)
@@ -131,14 +129,12 @@ def get_number_of_rows_and_cols(layer):
     return layer.weight.shape[0], np.prod(layer.weight.shape[1:])
 
 
-### Quantized model loader
 def load_gptq_weights(
     model: AutoModelForCausalLM,
     quantized_weights_path: Union[str, os.PathLike],
     quantized_config_path: Optional[str] = None,
     default_level: int = 0,
 ):
-    # Load weights from configuration if provided
     if quantized_config_path:
         with open(os.path.join(quantized_config_path), "r") as f:
             for line in f:
@@ -149,7 +145,6 @@ def load_gptq_weights(
                     os.path.join(quantized_weights_path, layer_name, f"{int(level)}.pt"),
                     map_location=layer.weight.device,
                 ).to(orig_dtype)
-    # Otherwise load uniform configuration
     else:
         for layer_name in sorted(os.listdir(quantized_weights_path)):
             if not os.path.isdir(os.path.join(quantized_weights_path, layer_name)):
@@ -169,7 +164,7 @@ def load_mat_gptq_weights(
     master_bitwidth: int = 8,
     slice_bitwidth: int = 8,
 ):
-        # Load weights from configuration if provided
+    """Load a MatGPTQ slice as dense weights."""
     if quantized_config_path:
         with open(os.path.join(quantized_config_path), "r") as f:
             for line in f:
@@ -189,11 +184,10 @@ def load_mat_gptq_weights(
                     scale.view(qweight.shape[0], -1, 1),
                     zero.view(qweight.shape[0], -1, 1),
                     master_bitwidth,
-                    int(bitwidth)
+                    int(bitwidth),
                 ).view_as(qweight)[:, perm]
 
                 layer.weight.data = weight.to(dtype=orig_dtype, device=orig_device)
-    # Otherwise load uniform configuration
     else:
         for layer_name in sorted(os.listdir(quantized_weights_path)):
             if not os.path.isdir(os.path.join(quantized_weights_path, layer_name)):
@@ -213,7 +207,7 @@ def load_mat_gptq_weights(
                 scale.view(qweight.shape[0], -1, 1),
                 zero.view(qweight.shape[0], -1, 1),
                 master_bitwidth,
-                slice_bitwidth
+                slice_bitwidth,
             ).view_as(qweight)[:, perm]
 
             layer.weight.data = weight.to(dtype=orig_dtype, device=orig_device)
@@ -227,13 +221,10 @@ def layer_order_fn(layer_name: str):
 
 def group_layers(model: nn.Module, layer_names: Sequence[str], group_rule: Optional[str] = None) -> Tuple[Sequence[str]]:
     assert group_rule in ["none", "name", "size"]
-    # No grouping
     if group_rule == "none":
         group_key_fn = lambda layer_name: 0
-    # Group by last part of the name
     elif group_rule == "name":
         group_key_fn = lambda layer_name: layer_name.split(".")[-1]
-    # Group by size
     elif group_rule == "size":
         group_key_fn = lambda layer_name: model.get_submodule(layer_name).weight.numel()
     groups = defaultdict(list)
@@ -247,9 +238,9 @@ def suspend_nn_inits():
     def skip(*args, **kwargs):
         pass
 
-    saved_inits = torch.nn.init.kaiming_uniform_, torch.nn.init.uniform_, torch.nn.init.normal_  # saving
-    torch.nn.init.kaiming_uniform_ = torch.nn.init.uniform_ = torch.nn.init.normal_ = skip  # replacing
+    saved_inits = torch.nn.init.kaiming_uniform_, torch.nn.init.uniform_, torch.nn.init.normal_
+    torch.nn.init.kaiming_uniform_ = torch.nn.init.uniform_ = torch.nn.init.normal_ = skip
     try:
         yield
     finally:
-        torch.nn.init.kaiming_uniform_, torch.nn.init.uniform_, torch.nn.init.normal_ = saved_inits  # restoring
+        torch.nn.init.kaiming_uniform_, torch.nn.init.uniform_, torch.nn.init.normal_ = saved_inits

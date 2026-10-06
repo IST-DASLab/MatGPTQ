@@ -14,10 +14,7 @@ def fix_seed(seed: int):
 
 
 def to(data: Any, *args, **kwargs):
-    """
-    # adopted from https://github.com/Yura52/delu/blob/main/delu/_tensor_ops.py
-    TODO
-    """
+    """Move tensors recursively; adapted from https://github.com/Yura52/delu/blob/main/delu/_tensor_ops.py."""
 
     def _to(x):
         return to(x, *args, **kwargs)
@@ -30,7 +27,6 @@ def to(data: Any, *args, **kwargs):
         return type(data)((k, _to(v)) for k, v in data.items())
     elif dataclasses.is_dataclass(data):
         return type(data)(**{k: _to(v) for k, v in vars(data).items()})
-    # do nothing if provided value is not tensor or collection of tensors
     else:
         return data
 

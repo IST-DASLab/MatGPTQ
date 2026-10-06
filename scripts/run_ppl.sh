@@ -1,7 +1,7 @@
 #!/bin/bash
 
-MODEL_ID="meta-llama/Llama-3.1-8B-Instruct"
-# QUANT_PATH="/path/to/your/data/folder"  # Modify this path to point to your local folder
+MODEL_ID="Qwen/Qwen3-8B"
+QUANT_PATH=".weights/Qwen3-8B"  # Modify this path to point to your local folder
 MASTER_BITWIDTH=8
 UNIFORM_BITWIDTH=4
 

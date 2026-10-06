@@ -1,4 +1,4 @@
-from typing import Tuple, Optional, List
+from typing import Tuple, Optional, List, Dict
 
 import torch
 import torch.nn as nn
@@ -17,18 +17,24 @@ torch.backends.cudnn.allow_tf32 = False
 
 
 class MatGPTQ:
+    """GPTQ with shared codes and weighted error feedback across bitwidths."""
 
     def __init__(
         self,
         layer: nn.Module,
         bitwidth_options: List[int],
-        bitwidth_weights: List[float],
+        bitwidth_weights: Dict[int, float],
         perchannel: bool = True,
         group_size: Optional[int] = None,
         sym: bool = False,
         rel_damp: float = 1e-2,
         block_size: int = None,
         act_order: bool = False,
+        scale_search: bool = False,
+        scale_search_grid: Optional[int] = None,
+        scale_search_zero_grid: int = 4,
+        scale_search_maxshrink: Optional[float] = None,
+        scale_search_normalize: bool = False,
         verbose: bool = False,
     ):
         assert max(bitwidth_options) <= 8, "Master bitwidth cannot exceed 8 bits."
@@ -36,7 +42,6 @@ class MatGPTQ:
         self.layer = layer
         self.W = self.layer.weight
         self.d_row, self.d_col = model_utils.get_number_of_rows_and_cols(layer)
-        # MatGPTQ hyperparameters
         self.master_bitwidth = max(bitwidth_options)
         self.bitwidth_options = bitwidth_options
         self.bitwidth_weights = bitwidth_weights
@@ -44,17 +49,24 @@ class MatGPTQ:
         self.block_size = block_size or self.d_col
         self.act_order = act_order
         self.group_size = group_size
-        # Quantizer hyperparameters
+        self.scale_search = scale_search
+        self.scale_search_zero_grid = scale_search_zero_grid
+        self.scale_search_normalize = scale_search_normalize
+        # Empirical shrink defaults: symmetric search has no zero adjustment.
+        self.scale_search_grid = scale_search_grid or (32 if sym else 24)
+        self.scale_search_maxshrink = (
+            (0.12 if sym else 0.25)
+            if scale_search_maxshrink is None
+            else scale_search_maxshrink
+        )
         self.quantizer = MatryoshkaQuantizer()
         self.quantizer.configure(bits=self.master_bitwidth, perchannel=perchannel, sym=sym)
-        # backup layer properties
         self.W_device = self.W.device
         self.W_dtype = self.W.dtype
         self.W_shape = self.W.shape
-        # init hessian
         self.H = None
+        self.hessian_diag = None
         self.num_samples = 0
-        # misc args
         self.verbose = verbose
 
     @staticmethod
@@ -63,23 +75,14 @@ class MatGPTQ:
             layer, (nn.Linear, _ConvNd)
         ), "OBC supports only linear and convolutional layers."
 
-    # preparatory methods
     @torch.no_grad()
     def update(self, input: Tensor) -> None:
-        """
-        Update the estimate of Hessian matrix from a batch of data.
-
-        Args:
-            input: batch of layer inputs
-        """
-        # get batch size
+        """Update the Hessian estimate from layer inputs."""
         batch_size = input.shape[0]
-        # init hessian
         if self.H is None:
             self.H = torch.zeros(
                 (self.d_col, self.d_col), device=input.device, dtype=torch.float32
             )
-        # input reshaping
         if isinstance(self.layer, nn.Linear):
             input = input.reshape(-1, input.shape[-1])
         else:
@@ -89,54 +92,44 @@ class MatGPTQ:
                 padding=self.layer.padding,
                 stride=self.layer.stride,
             )
-            # output size (batch_size, channels * \prod kernel_size, num_patches)
             input = unfold(input)
             input = input.transpose(1, 2).flatten(0, 1)
-        # cast input to float32 before addition
         input = input.float()
-        # hessian update
         beta = self.num_samples / (self.num_samples + batch_size)
         alpha = 2.0 / (self.num_samples + batch_size)
         self.H.addmm_(input.T, input, beta=beta, alpha=alpha)
-        # update number of collected samples
         self.num_samples += batch_size
 
     def reset(self) -> None:
         self.W = self.layer.weight
         self.H = None
+        self.hessian_diag = None
         self.num_samples = 0
         torch.cuda.empty_cache()
 
     @torch.no_grad()
     def quantization_pre_step(self) -> None:
-        """
-        Preparatory step with hessian regularization and weight reshaping.
-        """
-        # 1) Hessian preparation
+        """Regularize the Hessian and reshape weights."""
         assert (
             self.H is not None
         ), "One has to process at least one sample of calibration data to run pruning"
-        # synchronize Hessians
         if dist_utils.is_dist_available_and_initialized():
             dist.all_reduce(self.H, op=dist.ReduceOp.AVG)
-        # get ids of pruned channels
         pruned_ids = torch.diag(self.H) == 0
         self.H[pruned_ids, pruned_ids] = 1
-        # Hessian regularization
+        # Score search candidates with the undamped diagonal; pruned channels weigh zero.
+        self.hessian_diag = torch.diag(self.H).clone()
+        self.hessian_diag[pruned_ids] = 0
         damp = self.rel_damp * torch.diag(self.H).mean()
         self.H[range(self.d_col), range(self.d_col)] += damp
-        # 2) Weight preparation
-        # copy weight, flatten and convert to float
         self.W = self.W.clone().float()
         if isinstance(self.layer, _ConvNd):
             self.W = self.W.flatten(1, -1)
         self.W[:, pruned_ids] = 0
-        # flag pre step as completed
         self.pre_step_completed = True
 
     @torch.no_grad()
     def step(self) -> Tuple[dict, dict, dict, Optional[Tensor]]:
-        # 1) define constants and chunk
         d_row, d_col, block_size, device, dtype = (
             self.d_row,
             self.d_col,
@@ -144,7 +137,6 @@ class MatGPTQ:
             self.W_device,
             self.W_dtype,
         )
-        # get quantization group size
         group_size = self.group_size or d_col
         num_groups = d_col // group_size
 
@@ -157,54 +149,50 @@ class MatGPTQ:
             perm = torch.argsort(torch.diag(self.H), descending=True)
             self.W.data = self.W[:, perm]
             self.H.data = self.H[perm, :][:, perm]
+            # Match search weights to the permuted columns.
+            self.hessian_diag = self.hessian_diag[perm]
 
         if dist_utils.is_main():
-            # prepare weight and Cholesky of H^{-1}
-            w_all, H_inv_cho_all = self._prepare()
-
-            w = w_all.clone()
-            H_inv_cho = H_inv_cho_all.clone()
+            w, H_inv_cho = self._prepare()
 
             quantizer = self.quantizer
             if not quantizer.ready():
+                # Grouped quantization refits before the first column.
                 quantizer.find_params(w, weight=True)
 
             if not self.group_size:
-                self.scale = quantizer.scale.to(dtype)
-                self.zero = quantizer.zero.to(zero.dtype)
+                self._find_params(w, slice(0, d_col))
+                scale[:, 0] = quantizer.scale.flatten()
+                zero[:, 0] = quantizer.zero.flatten()
 
-            # iterate over columns
             for c1 in range(0, d_col, block_size):
                 c2 = min(c1 + block_size, d_col)
-                ncols = c2 - c1  # number of columns
-                w_blk = w[:, c1:c2].clone()  # column-wise weight slice
+                ncols = c2 - c1
+                w_blk = w[:, c1:c2].clone()
                 errs = torch.zeros_like(w_blk)
-                losses_blk = torch.zeros_like(w_blk)
                 H_inv_cho_blk = H_inv_cho[c1:c2, c1:c2]
-                # 2) iterate over block
                 for i in range(ncols):
                     w_ci = w_blk[:, i]
                     d = H_inv_cho_blk[i, i]
 
                     if self.group_size and (c1 + i) % group_size == 0:
-                        quantizer.find_params(
-                            w[:, (c1 + i) : (c1 + i + group_size)], weight=True
-                        )
+                        cols = slice(c1 + i, c1 + i + group_size)
+                        self._find_params(w[:, cols], cols)
                         scale[:, (c1 + i) // group_size] = quantizer.scale.flatten()
                         zero[:, (c1 + i) // group_size] = quantizer.zero.flatten()
 
-                    q, loss = quantizer.quantize(
+                    q, residual = quantizer.quantize(
                         w_ci.unsqueeze(1), self.bitwidth_options, self.bitwidth_weights
                     )
-                    err = loss.flatten()
                     qweight[:, c1 + i] = q.flatten()
-                    err = (err / len(self.bitwidth_options)) / d
-                    losses_blk[:, i] = err**2
+                    # quantize already averages residuals over bitwidths.
+                    err = residual.flatten() / d
 
-                    w[:, c1 + i] = quantizer.dequantize(q, self.master_bitwidth, self.master_bitwidth).flatten()
+                    w[:, c1 + i] = quantizer.dequantize(
+                        q, self.master_bitwidth, self.master_bitwidth
+                    ).flatten()
                     w_blk[:, i:].addr_(err, H_inv_cho_blk[i, i:], alpha=-1)
                     errs[:, i] = err
-                # 3) update the weights after block
                 w[:, c2:].addmm_(errs, H_inv_cho[c1:c2, c2:], alpha=-1)
         else:
             qweight = torch.empty(d_row, d_col, device=device, dtype=torch.uint8)
@@ -219,6 +207,23 @@ class MatGPTQ:
 
         return qweight, scale, zero, perm
 
+    @torch.no_grad()
+    def _find_params(self, w_cols: Tensor, cols: slice) -> None:
+        """Fit shared scale and zero for one column group."""
+        if not self.scale_search:
+            self.quantizer.find_params(w_cols, weight=True)
+            return
+        self.quantizer.find_params_sliced(
+            w_cols,
+            self.bitwidth_options,
+            self.bitwidth_weights,
+            self.hessian_diag[cols],
+            grid=self.scale_search_grid,
+            zero_grid=self.scale_search_zero_grid,
+            normalize=self.scale_search_normalize,
+            maxshrink=self.scale_search_maxshrink,
+        )
+
     def quantize(self) -> Tensor:
         self.quantization_pre_step()
         return self.step()
@@ -226,14 +231,11 @@ class MatGPTQ:
     @torch.no_grad()
     def _prepare(self):
         w = self.W
-        # get columns with all zeros
         zero_cols = torch.nonzero(w.eq(0).all(dim=0))
         H = self.H
-        # mask rows with zero input channels
         H[zero_cols, :] = 0
         H[:, zero_cols] = 0
         H[zero_cols, zero_cols] = 1
-        # invert
         H = linalg_utils.inv_sym(H)
         H_inv_cho = torch.linalg.cholesky(H, upper=True)
         return w, H_inv_cho

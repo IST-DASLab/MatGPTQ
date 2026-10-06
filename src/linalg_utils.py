@@ -6,7 +6,5 @@ __all__ = ["inv_sym"]
 
 
 def inv_sym(X: Tensor):
-    """
-    More efficient and stable inversion of symmetric matrices.
-    """
+    """Invert a symmetric positive definite matrix via Cholesky."""
     return torch.cholesky_inverse(torch.linalg.cholesky(X))

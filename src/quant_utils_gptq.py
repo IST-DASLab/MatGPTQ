@@ -41,6 +41,7 @@ class Quantizer(nn.Module):
         bits,
         perchannel=False,
         sym=True,
+        mse=False,
         norm=2.0,
         grid=100,
         maxshrink=0.8,
@@ -50,6 +51,8 @@ class Quantizer(nn.Module):
         self.maxq = torch.tensor(2**bits - 1 - reserved_bins)
         self.perchannel = perchannel
         self.sym = sym
+        # Search range shrinkage per row to minimize sum |x - Q(x)|**norm.
+        self.mse = mse
         self.norm = norm
         self.grid = grid
         self.maxshrink = maxshrink
@@ -77,10 +80,9 @@ class Quantizer(nn.Module):
         xmax = x.max(1).values
 
         if self.sym:
+            # Center every channel, including all-positive groups, on zero.
             xmax = torch.maximum(torch.abs(xmin), xmax)
-            tmp = xmin < 0
-            if torch.any(tmp):
-                xmin[tmp] = -xmax[tmp]
+            xmin = -xmax
         tmp = xmin == xmax
         xmin[tmp] = -1
         xmax[tmp] = +1
@@ -90,6 +92,9 @@ class Quantizer(nn.Module):
             self.zero = torch.full_like(self.scale, (self.maxq + 1) / 2)
         else:
             self.zero = torch.round(-xmin / self.scale)
+
+        if self.mse:
+            self._mse_search(x, xmin, xmax)
 
         if not self.perchannel:
             if weight:
@@ -113,6 +118,27 @@ class Quantizer(nn.Module):
         if len(shape) == 2:
             self.scale = self.scale.unsqueeze(0)
             self.zero = self.zero.unsqueeze(0)
+
+    @torch.no_grad()
+    def _mse_search(self, x, xmin, xmax):
+        """Search per-row shrinkage to minimize sum |x - Q(x)|**norm; include the default fit."""
+        maxq = float(self.maxq)
+        best = torch.full_like(xmin, float("inf"))
+        best_scale, best_zero = self.scale.clone(), self.zero.clone()
+        steps = max(int(round(self.maxshrink * self.grid)), 1)
+        for i in range(steps):
+            p = 1.0 - i / self.grid
+            xmin1, xmax1 = p * xmin, p * xmax
+            scale1 = (xmax1 - xmin1) / maxq
+            scale1 = torch.where(scale1 > 0, scale1, torch.ones_like(scale1))
+            zero1 = self.zero if self.sym else torch.round(-xmin1 / scale1)
+            q = quantize_dequantize(x, scale1.unsqueeze(1), zero1.unsqueeze(1), maxq)
+            err = (q - x).abs_().pow_(self.norm).sum(1)
+            take = err < best
+            best = torch.where(take, err, best)
+            best_scale = torch.where(take, scale1, best_scale)
+            best_zero = torch.where(take, zero1, best_zero)
+        self.scale, self.zero = best_scale, best_zero
 
     def quantize_dequantize(self, x):
         if self.ready():
@@ -176,7 +202,6 @@ class GPTQLinear(nn.Module):
     def forward(self, input: torch.Tensor):
         if self.perm is not None:
             input = input[..., self.perm]
-        # get weight without outliers
         weight = self.get_weight()
         out = F.linear(input, weight, self.bias)
         return out
